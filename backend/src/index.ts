@@ -1,5 +1,6 @@
 /**
  * Trinity Calibrated Portfolio - Brier honesty + novelty + EV ranking.
+ * Evolution: time-decayed Brier + holdout protocol.
  */
 import express from "express";
 import cors from "cors";
@@ -135,6 +136,46 @@ app.post("/api/portfolio/audit", (req, res) => {
   const ranked = rankPrograms();
   const after = ranked.find((p) => p.id === target.id);
   res.json({ audited: target.id, predicted, actual, beforeMultiplier: target.fundingMultiplier, afterMultiplier: after?.fundingMultiplier, afterStance: after?.stance, note: "Adversarial actual recorded." });
+});
+
+// Evolution: time-decayed Brier + holdout protocol
+app.get("/api/portfolio/brier-decay", (req, res) => {
+  const halfLifeDays = Number(req.query.halfLifeDays) || 30;
+  const halfLifeMs = halfLifeDays * 864e5;
+  const now = Date.now();
+  const byProgram: Record<string, { weighted: number; weight: number; n: number }> = {};
+  for (const e of ENTRIES) {
+    const age = now - e.ts;
+    const w = Math.pow(0.5, age / halfLifeMs);
+    if (!byProgram[e.programId]) byProgram[e.programId] = { weighted: 0, weight: 0, n: 0 };
+    const sq = (e.predicted - e.actual) ** 2;
+    byProgram[e.programId].weighted += sq * w;
+    byProgram[e.programId].weight += w;
+    byProgram[e.programId].n++;
+  }
+  const rows = Object.entries(byProgram).map(([id, v]) => ({
+    programId: id,
+    decayedBrier: v.weight ? v.weighted / v.weight : null,
+    n: v.n,
+    halfLifeDays,
+  }));
+  res.json({ halfLifeDays, programs: rows });
+});
+
+app.post("/api/portfolio/holdout", (req, res) => {
+  const { programId } = req.body || {};
+  const pool = programId ? ENTRIES.filter((e) => e.programId === programId) : ENTRIES;
+  if (pool.length < 2) return res.status(400).json({ error: "need at least 2 entries for holdout" });
+  const hold = pool[pool.length - 1];
+  const train = pool.slice(0, -1);
+  const meanPred = train.reduce((s, e) => s + e.predicted, 0) / train.length;
+  const residual = Math.abs(meanPred - hold.actual);
+  res.json({
+    heldOut: { predicted: hold.predicted, actual: hold.actual, programId: hold.programId },
+    trainMeanPredicted: meanPred,
+    residual,
+    verdict: residual < 0.2 ? "holdout aligned" : residual < 0.4 ? "mild drift" : "holdout miss - recalibrate",
+  });
 });
 
 app.listen(PORT, () => console.log(`Trinity Calibrated Portfolio on :${PORT}`));
